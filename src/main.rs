@@ -3,6 +3,8 @@ use reqwest::header::HeaderMap;
 
 mod config;
 mod daemon;
+mod matrix;
+mod session;
 mod utils;
 
 use crate::config::*;
@@ -35,6 +37,10 @@ struct PokemArgs {
     /// Formatting for the message. "markdown" or "plain".
     #[arg(long)]
     format: Option<String>,
+
+    /// Prepare a new state directory from a private, offline legacy snapshot
+    #[arg(long, num_args = 2, value_names = ["SNAPSHOT", "DESTINATION"])]
+    migrate_legacy_state: Option<Vec<PathBuf>>,
 
     /// Message to send
     #[arg()]
@@ -75,6 +81,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Read in the config file
     let args = PokemArgs::parse();
+    if let Some(paths) = args.migrate_legacy_state {
+        return session::migrate(&paths[0], &paths[1]).await;
+    }
     let config: Config = get_config_or_default(&args.config);
     *GLOBAL_CONFIG.lock().unwrap() = Some(config.clone());
 

@@ -157,24 +157,18 @@ pub async fn daemon(
     GLOBAL_BOT.lock().unwrap().replace(bot.clone());
 
     // Register an info command to echo the room info
-    bot.register_text_command(
-        "info",
-        None,
-        Some("Print room info".to_string()),
-        |_, _, room| async move {
-            if can_message_room(&room).await {
-                send_help(&room).await;
-            }
-            Ok(())
-        },
-    )
-    .await;
+    bot.register_text_command("info", None, "Print room info", |_, _, room| async move {
+        if can_message_room(&room).await {
+            send_help(&room).await;
+        }
+        Ok(())
+    });
 
     // Register a poke command that will send a poke
     bot.register_text_command(
         "poke",
-        Some("<room> <message>".to_string()),
-        Some("Poke the room".to_string()),
+        Some("<room> <message>"),
+        "Poke the room",
         |_, msg, room| async move {
             // Get the room and message
             let mut args = msg
@@ -210,14 +204,13 @@ pub async fn daemon(
             }
             Ok(())
         },
-    )
-    .await;
+    );
 
     // Block Pok'em from sending messages to this room
     bot.register_text_command(
         "block",
         None,
-        Some("Block Pok'em from sending messages to this room".to_string()),
+        "Block Pok'em from sending messages to this room",
         |_, _, room| async move {
             if can_message_room(&room).await {
                 // If we can't message the room we won't make any changes here
@@ -233,14 +226,13 @@ pub async fn daemon(
             }
             Ok(())
         },
-    )
-    .await;
+    );
 
     // Unblock Pok'em from sending messages to this room
     bot.register_text_command(
         "unblock",
         None,
-        Some("Unblock Pok'em to allow notifications to this room".to_string()),
+        "Unblock Pok'em to allow notifications to this room",
         |_, _, room| async move {
             if room.remove_tag("dev.pokem.block".into()).await.is_ok() {
                 room.send(RoomMessageEventContent::text_plain(
@@ -257,17 +249,16 @@ pub async fn daemon(
             }
             Ok(())
         },
-    )
-    .await;
+    );
 
     // Register command to set variables
     bot.register_text_command(
         "set",
-        Some("<block|auth> <on|off|token>".to_string()),
-        Some("Configure settings for Pok'em in this room".to_string()),
+        Some("<block|auth> <on|off|token>"),
+        "Configure settings for Pok'em in this room",
         set_command,
-    )
-    .await;
+    );
+    bot.register_help_command();
 
     // Spawn a tokio task to continuously accept incoming connections
     let rooms = Arc::new(RwLock::new(rooms));
@@ -304,7 +295,15 @@ pub async fn daemon(
     // It never exits
     loop {
         if let Err(e) = bot.run().await {
-            error!("Bot restarting after it exited with error: {e}");
+            use matrix_sdk::ruma::api::error::ErrorKind;
+            if matches!(
+                e.client_api_error_kind(),
+                Some(ErrorKind::UnknownToken(_) | ErrorKind::MissingToken)
+            ) {
+                return Err(e.into());
+            }
+            error!("Matrix sync failed, retrying: {e}");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     }
 }

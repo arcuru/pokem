@@ -194,6 +194,40 @@ daemon:
   port: 80
 ```
 
+### Upgrading an existing Matrix state directory
+
+Pok'em no longer opens unprepared Headjack state. Do not start the new version
+with an empty `state_dir` as a workaround: that would log in as a new device
+without the old device's encryption keys.
+
+1. Stop the old daemon and all CLI processes that use its Matrix state. Disable
+   automatic restarts and keep them disabled until cutover. The old binary does
+   not honor the new version's exclusive lock.
+2. Take a private, quiescent copy of the **entire** state directory, including
+   `session`, the database subdirectory named in its JSON, and all SQLite
+   sidecar files. Do not edit the JSON or copy the two databases independently.
+   The files contain credentials and private keys; restrict access to the
+   Pok'em account (the snapshot directory must be mode `0700`). Keep the
+   original directory and the old binary available for rollback. Without
+   explicit `state_dir`, the legacy path is the platform's state directory
+   (usually `$XDG_STATE_HOME` or `~/.local/state`) plus `matrix.username`.
+3. While still offline, run
+   `pokem --migrate-legacy-state /path/to/snapshot /path/to/new-state`.
+   The destination must not exist. This opens only a new private copy; it never
+   changes the snapshot or contacts Matrix. If it fails, keep the snapshot
+   untouched and investigate before trying again with a different destination.
+   Do not start Pok'em against a failed or partial destination.
+4. Only after the command succeeds, point `matrix.state_dir` at the new
+   directory and start one Pok'em process. Check that it uses the existing
+   device and can read encrypted messages before relying on it for notifications.
+   Do not run the old and new copies for the same device concurrently.
+
+Before cutover, roll back by restarting the old binary on its untouched,
+matching original JSON and store. Never downgrade in place. After the new
+version has synced or sent messages, switching to the old snapshot would also
+revert local encryption and sync state; it is not a safe rollback of that
+post-cutover state.
+
 ## Authentication
 
 You can configure an Authentication token from the Matrix side, so that poking a Matrix room would require knowing the token.

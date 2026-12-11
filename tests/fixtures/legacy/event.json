@@ -1,0 +1,13 @@
+{
+  "content": {
+    "algorithm": "m.megolm.v1.aes-sha2",
+    "ciphertext": "AwgAEoABX4j75kcnS5lnsJGnTiLF4kJRpWzI/e/H2Nw1cj3xeOxir3y5PeoP/NgBvHT3kKSIRdS1lXfDn6YGKp/Ax8n9RDnT558h4nfokN8ASAACfi8IHaTBySGz1pqA9sBsM6E8UikPMYyHPXwp+hs41ZwpL2BFuaOT6YxzHHkdFfwhMWbSOgIaCKJ3vfOFQeAzOxXpMeZSVtVJTFnesaDb0f+ORvKPE9JcchmvwFAjjcQFJLWtJ5Vh7JEwMO+FwIbJ/E5qCDxwZ9ImhQ4",
+    "device_id": "POKEMPROBE",
+    "sender_key": "ssqBBB3X8nwtalAeid8RU0mrrjbUDlBHP2qji7uQxTQ",
+    "session_id": "Ff0yGDaDqlrjUlzMDvCrUUIQ7Elwt/yKhVeZehIUvOE"
+  },
+  "event_id": "$old-encrypted",
+  "origin_server_ts": 1761000000000,
+  "sender": "@operator:spike.invalid",
+  "type": "m.room.encrypted"
+}
