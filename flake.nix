@@ -5,10 +5,7 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     pre-commit-hooks = {
       url = "github:cachix/pre-commit-hooks.nix";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        nixpkgs-stable.follows = "nixpkgs";
-      };
+      inputs.nixpkgs.follows = "nixpkgs";
     };
 
     crane.url = "github:ipetkov/crane";
@@ -164,7 +161,7 @@
           git-cliff
           go-task
           gum # Pretty printing in scripts
-          nodePackages.prettier
+          prettier
           statix
 
           # Code coverage
