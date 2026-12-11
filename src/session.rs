@@ -1,7 +1,18 @@
 //! Encrypted Matrix state. Never open a legacy store from normal startup.
 use anyhow::{bail, ensure, Context, Result};
 use matrix_sdk::{
-    authentication::matrix::MatrixSession, store::StateStoreDataKey, Client, StateStore,
+    authentication::matrix::MatrixSession,
+    config::RequestConfig,
+    reqwest,
+    ruma::api::{
+        client::{
+            session::login::v3 as login,
+            uiaa::{MatrixUserIdentifier, UserIdentifier},
+        },
+        error::ErrorKind,
+    },
+    store::StateStoreDataKey,
+    Client, HttpError, StateStore,
 };
 use matrix_sdk_crypto::store::CryptoStore;
 use matrix_sdk_sqlite::{SqliteCryptoStore, SqliteStateStore, STATE_STORE_DATABASE_NAME};
@@ -127,15 +138,20 @@ fn write_session(root: &Path, session: &SavedSession) -> Result<()> {
     Ok(())
 }
 
-fn validate_session(homeserver: &str, passphrase: &str, session: &MatrixSession) -> Result<()> {
-    let url = url::Url::parse(homeserver).context("Invalid saved homeserver URL")?;
+fn homeserver_url(homeserver: &str) -> Result<url::Url> {
+    let url = url::Url::parse(homeserver).context("Invalid Matrix homeserver URL")?;
     ensure!(
         matches!(url.scheme(), "https" | "http")
             && url.host().is_some()
             && url.username().is_empty()
             && url.password().is_none(),
-        "Invalid saved homeserver URL"
+        "Invalid Matrix homeserver URL"
     );
+    Ok(url)
+}
+
+fn validate_session(homeserver: &str, passphrase: &str, session: &MatrixSession) -> Result<()> {
+    homeserver_url(homeserver)?;
     ensure!(
         !passphrase.is_empty()
             && !session.meta.device_id.as_str().is_empty()
@@ -233,9 +249,14 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
     for entry in fs::read_dir(&root)? {
         ensure!(
             entry?.file_name() == LOCK,
-            "Matrix state exists without a session; refusing password login"
+            "Matrix state exists without a session at {}; refusing password login. Preserve this directory and check the homeserver device list and any matching backup before proceeding",
+            root.display()
         );
     }
+    Ok((initialize(config, &root, &db).await?, guard))
+}
+
+async fn initialize(config: &MatrixConfig, root: &Path, db: &Path) -> Result<Client> {
     let password = match &config.password {
         Some(password) => password.clone(),
         None => {
@@ -249,25 +270,99 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
             password.trim().to_owned()
         }
     };
-    create_private_dir(&db)?;
+    let homeserver = homeserver_url(&config.homeserver_url)?;
+    // The SDK's login builder retries. Use an unauthenticated client for one
+    // typed POST instead, and finish version discovery before arming the store.
+    let transport = reqwest::Client::builder()
+        .user_agent("matrix-rust-sdk")
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .context("Preparing Matrix login transport")?;
+    let login_client = Client::builder()
+        .homeserver_url(homeserver.as_str())
+        .http_client(transport)
+        .request_config(RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .context("Preparing Matrix login client")?;
+    login_client
+        .server_versions()
+        .await
+        .context("Checking Matrix server versions before login")?;
+    let mut request = login::Request::new(login::LoginInfo::Password(login::Password::new(
+        UserIdentifier::Matrix(MatrixUserIdentifier::new(config.username.clone())),
+        password,
+    )));
+    request.initial_device_display_name = Some("headjack client".into());
+
+    // Reserve the final store path under the lock before any request that
+    // could register a device. Even an empty db blocks later password login.
+    let root_dir = File::open(root)?;
+    create_private_dir(db)?;
+    if let Err(error) = root_dir.sync_all() {
+        fs::remove_dir(db).context("Could not remove the unused Matrix store directory")?;
+        return Err(error).context("Preparing the Matrix store directory before login");
+    }
+    let inspect = || {
+        format!(
+        "Matrix login may have created a device; preserve the state at {} and check the homeserver device list before any new login",
+        root.display()
+    )
+    };
+    let response = match login_client.send(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            let rejected = error.as_client_api_error().is_some_and(|error| {
+                error.status_code == 403 && matches!(error.error_kind(), Some(ErrorKind::Forbidden))
+            });
+            if rejected || matches!(error, HttpError::IntoHttp(_)) {
+                // This is only the empty directory we just reserved. Never
+                // recursively remove state, even on a definitive rejection.
+                fs::remove_dir(db).context("Could not remove the unused Matrix store directory")?;
+                root_dir
+                    .sync_all()
+                    .context("Saving removal of the unused Matrix store directory")?;
+                if rejected {
+                    bail!("Matrix password login was rejected; check the username and password and try again");
+                }
+                return Err(error).context("Preparing the Matrix password request");
+            }
+            bail!("{}", inspect());
+        }
+    };
+    save_new_session(root, db, homeserver, response)
+        .await
+        .with_context(inspect)
+}
+
+async fn save_new_session(
+    root: &Path,
+    db: &Path,
+    homeserver: url::Url,
+    response: login::Response,
+) -> Result<Client> {
+    // Preserve the SDK login builder's well-known homeserver selection.
+    let homeserver = response
+        .well_known
+        .as_ref()
+        .and_then(|info| url::Url::parse(&info.homeserver.base_url).ok())
+        .unwrap_or(homeserver);
+    let user_session = MatrixSession::from(&response);
     let passphrase = rand::random::<[u8; 32]>()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let client = client(&config.homeserver_url, &db, &passphrase).await?;
+    validate_session(homeserver.as_str(), &passphrase, &user_session)?;
+    let client = client(homeserver.as_str(), db, &passphrase).await?;
     client
-        .matrix_auth()
-        .login_username(&config.username, &password)
-        .initial_device_display_name("headjack client")
+        .restore_session(user_session.clone())
         .await
-        .context("Matrix password login failed")?;
-    let user_session = client
-        .matrix_auth()
-        .session()
-        .context("Missing Matrix session after login")?;
-    let ed25519 = account_key(&db, &passphrase, &user_session).await?;
+        .context("Activating new Matrix session")?;
+    let ed25519 = account_key(db, &passphrase, &user_session).await?;
     write_session(
-        &root,
+        root,
         &SavedSession {
             version: VERSION,
             homeserver: client.homeserver().to_string(),
@@ -276,7 +371,7 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
             ed25519,
         },
     )?;
-    Ok((client, guard))
+    Ok(client)
 }
 
 /// Copy a quiescent legacy snapshot into a new, private directory before touching SQLite.

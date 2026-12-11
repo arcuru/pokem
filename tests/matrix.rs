@@ -42,6 +42,12 @@ impl Drop for Server {
 
 impl Server {
     async fn start(reply: impl Fn(&Call) -> Option<Value> + Send + Sync + 'static) -> Self {
+        Self::start_with_status(move |call| reply(call).map(|body| (200, body))).await
+    }
+
+    async fn start_with_status(
+        reply: impl Fn(&Call) -> Option<(u16, Value)> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -77,12 +83,11 @@ impl Server {
                                     .is_some_and(|v| v == format!("Bearer {TOKEN}").as_str()),
                                 body: serde_json::from_slice(&body).unwrap_or_default(),
                             };
-                            let answer = standard(&call).or_else(|| reply(&call));
+                            let answer =
+                                reply(&call).or_else(|| standard(&call).map(|body| (200, body)));
                             requests.lock().unwrap().push(call);
-                            let (status, body) = answer.map_or_else(
-                                || (404, json!({"errcode":"M_NOT_FOUND","error":"not in loopback fixture"})),
-                                |answer| (200, answer),
-                            );
+                            let (status, body) = answer.unwrap_or_else(||
+                                (404, json!({"errcode":"M_NOT_FOUND","error":"not in loopback fixture"})));
                             Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(status)
@@ -328,17 +333,21 @@ async fn migrate_and_run_daemon_with_retained_room_key() {
 
 #[tokio::test]
 async fn password_login_then_restore_cursor_tags_and_send() {
-    let server = Server::start(|call| {
+    let server = Server::start_with_status(|call| {
         if call.path.ends_with("/login") && call.method == "POST" {
+            if call.body["password"] == "rejected-password" {
+                return Some((403, json!({"errcode":"M_FORBIDDEN","error":"Invalid password"})));
+            }
             assert_eq!(call.body["password"], "synthetic-only");
-            Some(json!({"user_id":USER,"device_id":"POKEMPROBE","access_token":TOKEN}))
+            Some((200, json!({"user_id":USER,"device_id":"POKEMPROBE","access_token":TOKEN})))
         } else if call.path.ends_with("/sync") && call.auth {
-            match call.since.as_deref() {
+            let body = match call.since.as_deref() {
                 None => Some(json!({"next_batch":"first","rooms":{"join":{ROOM:room(vec![], json!([{"type":"m.tag","content":{"tags":{"dev.pokem.auth.fixture":{}}}}]))}}})),
                 Some("first") => Some(json!({"next_batch":"second"})),
                 Some("second") => Some(json!({"next_batch":"third"})),
                 _ => None,
-            }
+            };
+            body.map(|body| (200, body))
         } else {
             None
         }
@@ -346,14 +355,37 @@ async fn password_login_then_restore_cursor_tags_and_send() {
     let tmp = tempfile::tempdir().unwrap();
     let state = tmp.path().join("state");
     let config = config(tmp.path(), &state, &server);
+    let original = fs::read_to_string(&config).unwrap();
+    let start = |message: &str| {
+        let mut cmd = command();
+        cmd.arg("--config")
+            .arg(&config)
+            .args(["--room", ROOM, "--auth", "fixture", message]);
+        cmd
+    };
+    fs::write(&config, original.replace(&server.url, "invalid-url")).unwrap();
+    let bad_url = run(&mut start("nope")).await;
+    assert!(!bad_url.status.success());
+    assert!(server.calls.lock().unwrap().is_empty());
+    assert!(!state.join("db").exists(), "preflight left a partial store");
+
+    fs::write(
+        &config,
+        original.replace("synthetic-only", "rejected-password"),
+    )
+    .unwrap();
+    let rejected = run(&mut start("nope")).await;
+    assert!(!rejected.status.success());
+    assert!(!state.join("db").exists(), "rejection left a partial store");
+    assert!(!state.join("session").exists());
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        diagnostic.contains("password login was rejected"),
+        "{diagnostic}"
+    );
+    fs::write(&config, original).unwrap();
     for message in ["**first**", "second"] {
-        success(
-            run(command()
-                .arg("--config")
-                .arg(&config)
-                .args(["--room", ROOM, "--auth", "fixture", message]))
-            .await,
-        );
+        success(run(&mut start(message)).await);
     }
     let denied = run(command()
         .arg("--config")
@@ -364,8 +396,12 @@ async fn password_login_then_restore_cursor_tags_and_send() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("Incorrect Authentication Token"));
     let calls = server.calls.lock().unwrap();
     assert_eq!(
-        calls.iter().filter(|c| c.path.ends_with("/login")).count(),
-        1
+        calls
+            .iter()
+            .filter(|c| c.path.ends_with("/login"))
+            .map(|c| c.body["password"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["rejected-password", "synthetic-only"]
     );
     assert_eq!(
         calls
@@ -386,6 +422,68 @@ async fn password_login_then_restore_cursor_tags_and_send() {
         .unwrap()
         .contains("<strong>first</strong>"));
     assert_eq!(sends[1].body["body"], "second");
+}
+
+#[tokio::test]
+async fn ambiguous_login_is_not_retried_or_discarded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = AtomicUsize::new(0);
+    let server = Server::start_with_status(move |call| {
+        if !call.path.ends_with("/login") || call.method != "POST" {
+            return None;
+        }
+        // Even if a replay would be definitively rejected, the first POST
+        // might already have registered a device.
+        Some(if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            (
+                500,
+                json!({"errcode":"M_UNKNOWN","error":"Uncertain outcome"}),
+            )
+        } else {
+            (
+                403,
+                json!({"errcode":"M_FORBIDDEN","error":"Invalid password"}),
+            )
+        })
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let config = config(tmp.path(), &state, &server);
+    let start = || {
+        let mut cmd = command();
+        cmd.arg("--config")
+            .arg(&config)
+            .args(["--room", ROOM, "nope"]);
+        cmd
+    };
+    let failed = run(&mut start()).await;
+    assert!(!failed.status.success());
+    assert_eq!(
+        server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.path.ends_with("/login"))
+            .count(),
+        1
+    );
+    let diagnostic = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        diagnostic.contains("may have created a device"),
+        "{diagnostic}"
+    );
+    assert!(state.join("db").is_dir());
+    assert!(!state.join("session").exists());
+
+    let calls = server.calls.lock().unwrap().len();
+    let refused = run(&mut start()).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("state exists without a session"));
+    assert_eq!(server.calls.lock().unwrap().len(), calls);
+    assert!(state.join("db").is_dir());
 }
 
 #[tokio::test]
