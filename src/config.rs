@@ -1,4 +1,4 @@
-use headjack::Bot;
+use crate::matrix::Bot;
 /// Common config options for pok'em
 use lazy_static::lazy_static;
 

@@ -10,18 +10,17 @@ repository = "https://github.com/arcuru/pokem"
 homepage = "https://github.com/arcuru/pokem"
 categories =["command-line-utilities"]
 
-[[bin]]
-name = "pokem"
-test = false
-
 [dependencies]
-headjack = "0.4"
 anyhow = "1"
+rand = "0.10"
+tempfile = "3"
 is-terminal = "0.4"
 urlencoding = "2"
 tracing-subscriber = "0.3"
 tracing = "0.1"
-matrix-sdk = "0.7"
+matrix-sdk = { version = "0.20", features = ["markdown"] }
+matrix-sdk-crypto = "0.20"
+matrix-sdk-sqlite = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 clap = { version = "4", features = ["derive"] }
