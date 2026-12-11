@@ -10,10 +10,6 @@ repository = "https://github.com/arcuru/pokem"
 homepage = "https://github.com/arcuru/pokem"
 categories =["command-line-utilities"]
 
-[[bin]]
-name = "pokem"
-test = false
-
 [dependencies]
 anyhow = "1"
 rand = "0.10"
