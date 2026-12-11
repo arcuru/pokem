@@ -216,7 +216,10 @@ without the old device's encryption keys.
    The destination must not exist. This opens only a new private copy; it never
    changes the snapshot or contacts Matrix. If it fails, keep the snapshot
    untouched and investigate before trying again with a different destination.
-   Do not start Pok'em against a failed or partial destination.
+   Do not start Pok'em against a failed or partial destination. If the legacy
+   JSON and SQLite sync cursors disagree, recover a matching, quiescent copy of
+   the entire directory. Do not edit either cursor or combine files from
+   different snapshots.
 4. Only after the command succeeds, point `matrix.state_dir` at the new
    directory and start one Pok'em process. Check that it uses the existing
    device and can read encrypted messages before relying on it for notifications.
@@ -227,6 +230,21 @@ matching original JSON and store. Never downgrade in place. After the new
 version has synced or sent messages, switching to the old snapshot would also
 revert local encryption and sync state; it is not a safe rollback of that
 post-cutover state.
+
+### Matrix state lock and first login
+
+The daemon and direct Matrix CLI commands take the same exclusive lock for a
+`state_dir`. If the directory is in use, send through the running daemon or
+stop it and wait for it to exit before running the CLI directly. Do not delete
+`.pokem.lock`; the file can remain after exit, but the lock is released.
+
+For a new account setup, correct the configuration or credentials and rerun
+Pok'em if it fails before sending the login request or the homeserver
+explicitly rejects the password. If Pok'em reports that login may have created
+a device, or finds state without a session, stop and preserve the whole state
+directory. Check the homeserver's device list and any matching backup before
+trying another login. Do not delete the partial state or switch to an empty
+directory to bypass the check.
 
 ## Authentication
 
