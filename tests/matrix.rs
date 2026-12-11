@@ -137,14 +137,24 @@ fn config(temp: &Path, state: &Path, server: &Server) -> PathBuf {
 
 fn command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pokem"));
-    cmd.env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .kill_on_drop(true)
-        .stdin(Stdio::null());
+    // Rustls loads a trust store even for loopback HTTP. Nix's sandbox has no
+    // system roots; use a test-only CA whose private key was discarded.
+    cmd.env(
+        "SSL_CERT_FILE",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/loopback-ca.pem"
+        ),
+    )
+    .env_remove("SSL_CERT_DIR")
+    .env_remove("HTTP_PROXY")
+    .env_remove("HTTPS_PROXY")
+    .env_remove("ALL_PROXY")
+    .env_remove("http_proxy")
+    .env_remove("https_proxy")
+    .env_remove("all_proxy")
+    .kill_on_drop(true)
+    .stdin(Stdio::null());
     cmd
 }
 
