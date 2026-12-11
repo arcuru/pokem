@@ -343,12 +343,11 @@ async fn save_new_session(
     homeserver: url::Url,
     response: login::Response,
 ) -> Result<Client> {
-    // Preserve the SDK login builder's well-known homeserver selection.
-    let homeserver = response
+    let delegated = response
         .well_known
         .as_ref()
-        .and_then(|info| url::Url::parse(&info.homeserver.base_url).ok())
-        .unwrap_or(homeserver);
+        .map(|info| info.homeserver.base_url.as_str());
+    let homeserver = login_homeserver(homeserver, delegated)?;
     let user_session = MatrixSession::from(&response);
     let passphrase = rand::random::<[u8; 32]>()
         .iter()
@@ -372,6 +371,18 @@ async fn save_new_session(
         },
     )?;
     Ok(client)
+}
+
+fn login_homeserver(configured: url::Url, delegated: Option<&str>) -> Result<url::Url> {
+    // Like the SDK login builder, fall back to the configured URL if discovery is absent or unparseable.
+    let Some(delegated) = delegated.and_then(|url| url::Url::parse(url).ok()) else {
+        return Ok(configured);
+    };
+    ensure!(
+        configured.scheme() != "https" || delegated.scheme() != "http",
+        "Refusing Matrix login homeserver downgrade from HTTPS to HTTP"
+    );
+    Ok(delegated)
 }
 
 /// Copy a quiescent legacy snapshot into a new, private directory before touching SQLite.
@@ -438,4 +449,34 @@ pub async fn migrate(source: &Path, dest: &Path) -> Result<()> {
     )?;
     println!("Matrix state prepared. Keep the legacy snapshot untouched; configure state_dir to point at the new directory.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{homeserver_url, login_homeserver};
+
+    #[test]
+    fn login_rejects_https_to_http_delegation() {
+        let configured = homeserver_url("https://login.example").unwrap();
+        let error = login_homeserver(configured, Some("http://127.0.0.1:8080")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Refusing Matrix login homeserver downgrade from HTTPS to HTTP"
+        );
+    }
+
+    #[test]
+    fn login_preserves_https_delegation_and_explicit_loopback() {
+        let configured = homeserver_url("https://login.example").unwrap();
+        let delegated = "https://matrix.example/";
+        assert_eq!(
+            login_homeserver(configured, Some(delegated))
+                .unwrap()
+                .as_str(),
+            delegated
+        );
+
+        let loopback = homeserver_url("http://127.0.0.1:8080").unwrap();
+        assert_eq!(login_homeserver(loopback.clone(), None).unwrap(), loopback);
+    }
 }
