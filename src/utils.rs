@@ -1,6 +1,6 @@
 /// Common utils for pok'em
 use crate::config::*;
-use headjack::*;
+use crate::matrix::Bot;
 
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
@@ -372,31 +372,10 @@ async fn should_leave_room(room: &Room) -> bool {
 
 /// Login as a bot
 pub async fn connect(config: MatrixConfig) -> anyhow::Result<Bot> {
-    // The config file is read, now we can start up
-    let mut bot = Bot::new(BotConfig {
-        login: Login {
-            homeserver_url: config.homeserver_url,
-            username: config.username.clone(),
-            password: config.password,
-        },
-        name: Some(config.username.clone()),
-        allow_list: config.allow_list,
-        state_dir: config.state_dir,
-        command_prefix: if config.command_prefix.is_none() {
-            Some("!pokem".to_string())
-        } else {
-            config.command_prefix
-        },
-        room_size_limit: config.room_size_limit,
-    })
-    .await;
-
-    if let Err(e) = bot.login().await {
-        error!("Error logging in: {e}");
-    }
+    let bot = Bot::login(config).await?;
 
     // React to invites.
-    bot.join_rooms_callback(Some(|room: matrix_sdk::Room| async move {
+    bot.join_rooms_callback(|room: matrix_sdk::Room| async move {
         error!("Joined room: {}", room.room_id().as_str());
         if can_message_room(&room).await {
             room.send(RoomMessageEventContent::text_markdown(
@@ -406,13 +385,10 @@ pub async fn connect(config: MatrixConfig) -> anyhow::Result<Bot> {
             .expect("Failed to send message");
         }
         send_help(&room).await;
-        Ok(())
-    }));
+    });
 
-    // Syncs to the current state
-    if let Err(e) = bot.sync().await {
-        error!("Error syncing: {e}");
-    }
+    // Do not proceed with stale data if initial sync fails.
+    bot.sync().await?;
 
     info!("The client is ready! Listening to new messages…");
 
