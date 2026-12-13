@@ -1,4 +1,4 @@
-//! Encrypted Matrix state. Never open a legacy store from normal startup.
+//! Encrypted Matrix state. Legacy Headjack state is copied, never opened in place.
 use anyhow::{bail, ensure, Context, Result};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
@@ -27,9 +27,11 @@ use std::{
 use crate::config::MatrixConfig;
 
 const VERSION: u32 = 1;
-const SESSION: &str = "session";
+const SESSION: &str = "pokem-session.json";
 const STORE: &str = "db";
 const LOCK: &str = ".pokem.lock";
+const LEGACY_SESSION: &str = "session";
+const STAGING: &str = "db.upgrading";
 
 #[derive(Deserialize, Serialize)]
 struct SavedSession {
@@ -52,11 +54,6 @@ struct LegacyClient {
     homeserver: String,
     db_path: PathBuf,
     passphrase: String,
-}
-
-#[derive(Deserialize)]
-struct SessionVersion {
-    version: Option<u32>,
 }
 
 fn read_session<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -216,15 +213,21 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
             Err(e) => return Err(e.into()),
         }
     }
-    // Report legacy state before taking a lock or applying the new directory mode rules.
     let path = root.join(SESSION);
-    if metadata(&path)?.is_some() {
-        regular_file(&path)?;
-        ensure!(read_session::<SessionVersion>(&fs::read(&path)?)?.version.is_some(), "Legacy Matrix state: migrate an offline snapshot with --migrate-legacy-state before starting Pokem");
+    let legacy = root.join(LEGACY_SESSION);
+    if metadata(&path)?.is_none() && metadata(&legacy)?.is_some() {
+        // Headjack left its directory readable by others; the upgraded copy must not be.
+        let meta = fs::symlink_metadata(&root)?;
+        if meta.is_dir() && meta.mode() & 0o077 != 0 {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        }
     }
     private_dir(&root)?;
     let guard = lock(&root)?;
     let db = root.join(STORE);
+    if metadata(&path)?.is_none() && metadata(&legacy)?.is_some() {
+        upgrade_legacy(&root, &db).await?;
+    }
     if metadata(&path)?.is_some() {
         ensure!(
             regular_file(&path)?.permissions().mode() & 0o077 == 0,
@@ -392,38 +395,67 @@ fn login_homeserver(configured: url::Url, delegated: Option<&str>) -> Result<url
     Ok(delegated)
 }
 
-/// Copy a quiescent legacy snapshot into a new, private directory before touching SQLite.
-/// The source is never opened by the SDK and the original path in its JSON is not followed.
-pub async fn migrate(source: &Path, dest: &Path) -> Result<()> {
-    private_dir(source)?;
-    let session = source.join(SESSION);
-    regular_file(&session)?;
-    let bytes = fs::read(session)?;
-    if read_session::<SessionVersion>(&bytes)?.version.is_some() {
-        bail!("Expected a legacy Matrix session");
-    }
-    let legacy: LegacySession = read_session(&bytes)?;
-    let old = legacy.client_session;
+/// Copy Headjack state into the current layout under the state lock. The legacy
+/// files are only read, so the previous release can still start from them.
+async fn upgrade_legacy(root: &Path, db: &Path) -> Result<()> {
+    let legacy_path = root.join(LEGACY_SESSION);
+    regular_file(&legacy_path)?;
+    let legacy: LegacySession = read_session(&fs::read(legacy_path)?)?;
+    let old = &legacy.client_session;
     validate_session(&old.homeserver, &old.passphrase, &legacy.user_session)?;
-    let source_db = source.join(
-        old.db_path
-            .file_name()
-            .context("Invalid legacy database path")?,
-    );
-    validate_store(&source_db)?;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    // Use only the directory name: the JSON may hold a path from another host.
+    let name = old
+        .db_path
+        .file_name()
+        .context("Invalid legacy database path")?;
     ensure!(
-        !fs::canonicalize(parent)?.starts_with(fs::canonicalize(source)?),
-        "Destination must be outside the legacy snapshot"
+        ![STORE, STAGING, SESSION, LEGACY_SESSION, LOCK]
+            .iter()
+            .any(|reserved| name == *reserved),
+        "Invalid legacy database path"
     );
-    create_private_dir(dest).context("Migration needs a new destination directory")?;
-    let _guard = lock(dest)?;
-    let db = dest.join(STORE);
-    create_private_dir(&db)?;
-    for entry in fs::read_dir(source_db)? {
+    let source_db = root.join(name);
+    validate_store(&source_db)?;
+    ensure!(
+        metadata(db)?.is_none(),
+        "Interrupted Matrix state upgrade: {} exists without a session. The legacy state is untouched; remove that directory to retry the upgrade",
+        db.display()
+    );
+    let staging = root.join(STAGING);
+    if metadata(&staging)?.is_some() {
+        // Only an earlier, unfinished upgrade writes here, and only copies.
+        fs::remove_dir_all(&staging)?;
+    }
+    create_private_dir(&staging)?;
+    let ed25519 = match copy_legacy_store(&source_db, &staging, &legacy).await {
+        Ok(key) => key,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(
+                error.context("Upgrading legacy Matrix state; the legacy files are unchanged")
+            );
+        }
+    };
+    fs::rename(&staging, db)?;
+    File::open(root)?.sync_all()?;
+    let device = legacy.user_session.meta.device_id.clone();
+    write_session(
+        root,
+        &SavedSession {
+            version: VERSION,
+            homeserver: legacy.client_session.homeserver,
+            passphrase: legacy.client_session.passphrase,
+            user_session: legacy.user_session,
+            ed25519,
+        },
+    )?;
+    tracing::info!(%device, "Upgraded legacy Matrix state");
+    Ok(())
+}
+
+/// Copy the legacy databases and check them without any Matrix client or HTTP transport.
+async fn copy_legacy_store(source: &Path, db: &Path, legacy: &LegacySession) -> Result<String> {
+    for entry in fs::read_dir(source)? {
         let entry = entry?;
         let mut input = File::open(entry.path())?;
         let mut output = File::create_new(db.join(entry.file_name()))?;
@@ -431,31 +463,19 @@ pub async fn migrate(source: &Path, dest: &Path) -> Result<()> {
         output.set_permissions(fs::Permissions::from_mode(0o600))?;
         output.sync_all()?;
     }
-    File::open(&db)?.sync_all()?;
-    let ed25519 = account_key(&db, &old.passphrase, &legacy.user_session).await?;
-    // Open only the local stores: no Matrix client or HTTP transport during migration.
-    let store = SqliteStateStore::open(&db, Some(&old.passphrase)).await?;
+    File::open(db)?.sync_all()?;
+    let passphrase = &legacy.client_session.passphrase;
+    let ed25519 = account_key(db, passphrase, &legacy.user_session).await?;
+    let store = SqliteStateStore::open(db, Some(passphrase)).await?;
     let cursor = store
         .get_kv_data(StateStoreDataKey::SyncToken)
         .await?
         .and_then(|data| data.into_sync_token());
     ensure!(
         cursor == legacy.sync_token,
-        "Legacy JSON and SQLite sync cursors disagree; refusing migration"
+        "Legacy JSON and SQLite sync cursors disagree; refusing upgrade"
     );
-    drop(store);
-    write_session(
-        dest,
-        &SavedSession {
-            version: VERSION,
-            homeserver: old.homeserver,
-            passphrase: old.passphrase,
-            user_session: legacy.user_session,
-            ed25519,
-        },
-    )?;
-    println!("Matrix state prepared. Keep the legacy snapshot untouched; configure state_dir to point at the new directory.");
-    Ok(())
+    Ok(ed25519)
 }
 
 #[cfg(test)]
