@@ -10,7 +10,10 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{net::TcpListener, process::Command, task::JoinHandle, time::timeout};
@@ -199,7 +202,16 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     const CRYPTO_BYTES: &[u8] = include_bytes!("fixtures/legacy/matrix-sdk-crypto.sqlite3");
     let encrypted =
         serde_json::from_str::<Value>(include_str!("fixtures/legacy/event.json")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    let saved_path = state.join("pokem-session.json");
+    // Set if any request reaches the homeserver before the upgraded session exists.
+    let early = Arc::new(AtomicBool::new(false));
+    let (published, too_early) = (saved_path.clone(), early.clone());
     let server = Server::start(move |call| {
+        if !published.exists() {
+            too_early.store(true, Ordering::SeqCst);
+        }
         if !call.auth {
             return None;
         }
@@ -221,8 +233,6 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
         }
     }).await;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let state = tmp.path().join("state");
     let old_db = state.join("old-db");
     // Headjack created world-readable state; the upgrade tightens it.
     fs::DirBuilder::new().mode(0o755).create(&state).unwrap();
@@ -235,7 +245,6 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     };
     let legacy = legacy_with("legacy-next");
     let config = config(tmp.path(), &state, &server);
-    let saved_path = state.join("pokem-session.json");
     let unchanged = |legacy: &str| {
         assert_eq!(fs::read_to_string(state.join("session")).unwrap(), legacy);
         assert_eq!(
@@ -264,9 +273,8 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     fs::write(state.join("session"), &legacy).unwrap();
     fs::create_dir(state.join("db")).unwrap();
     let interrupted = run(command().arg("--daemon").arg("--config").arg(&config)).await;
-    assert!(
-        String::from_utf8_lossy(&interrupted.stderr).contains("Interrupted Matrix state upgrade")
-    );
+    assert!(String::from_utf8_lossy(&interrupted.stderr)
+        .contains("exists without a session next to legacy state"));
     unchanged(&legacy);
     fs::remove_dir(state.join("db")).unwrap();
     assert!(
@@ -274,9 +282,19 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
         "refused upgrades must stay offline"
     );
 
-    // A leftover partial copy from an earlier attempt is discarded.
+    // Unknown contents in the staging directory are never removed.
     fs::create_dir(state.join("db.upgrading")).unwrap();
-    fs::write(state.join("db.upgrading/partial"), b"partial").unwrap();
+    fs::write(state.join("db.upgrading/unknown"), b"keep").unwrap();
+    let foreign = run(command().arg("--daemon").arg("--config").arg(&config)).await;
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains("Unexpected contents"));
+    assert!(state.join("db.upgrading/unknown").exists());
+    fs::remove_file(state.join("db.upgrading/unknown")).unwrap();
+    // A leftover partial copy from an earlier attempt is discarded.
+    fs::write(
+        state.join("db.upgrading/matrix-sdk-crypto.sqlite3"),
+        b"partial",
+    )
+    .unwrap();
     let locked = fs::File::options()
         .read(true)
         .write(true)
@@ -335,11 +353,15 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
         Some("legacy-next")
     );
 
+    assert!(!early.load(Ordering::SeqCst), "network before upgrade");
     assert_eq!(fs::read_to_string(state.join("session")).unwrap(), legacy);
-    assert_eq!(
-        fs::read(old_db.join("matrix-sdk-crypto.sqlite3")).unwrap(),
-        CRYPTO_BYTES
-    );
+    for (name, bytes) in [
+        ("matrix-sdk-state.sqlite3", STATE_BYTES),
+        ("matrix-sdk-crypto.sqlite3", CRYPTO_BYTES),
+    ] {
+        assert_eq!(fs::read(old_db.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_dir(&old_db).unwrap().count(), 2);
     assert!(!state.join("db.upgrading").exists());
     let original = fs::read(&saved_path).unwrap();
     let mut saved: Value = serde_json::from_slice(&original).unwrap();
@@ -542,7 +564,9 @@ async fn incomplete_state_never_falls_back_to_login() {
     fs::remove_file(state.join("pokem-session.json")).unwrap();
     fs::write(state.join("session"), b"{}").unwrap();
     let output = run(&mut start()).await;
+    assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Matrix session file"));
+    assert!(!state.join("pokem-session.json").exists());
     assert!(server.calls.lock().unwrap().is_empty());
     assert!(!state.join("db").exists());
 }

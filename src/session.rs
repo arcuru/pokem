@@ -215,19 +215,28 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
     }
     let path = root.join(SESSION);
     let legacy = root.join(LEGACY_SESSION);
-    if metadata(&path)?.is_none() && metadata(&legacy)?.is_some() {
+    let db = root.join(STORE);
+    let upgrade = metadata(&path)?.is_none() && metadata(&legacy)?.is_some();
+    let guard = if upgrade {
+        ensure!(
+            fs::symlink_metadata(&root)?.is_dir(),
+            "Matrix state directory must be a directory: {}",
+            root.display()
+        );
+        let guard = lock(&root)?;
         // Headjack left its directory readable by others; the upgraded copy must not be.
-        let meta = fs::symlink_metadata(&root)?;
-        if meta.is_dir() && meta.mode() & 0o077 != 0 {
+        if fs::symlink_metadata(&root)?.mode() & 0o077 != 0 {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         }
-    }
-    private_dir(&root)?;
-    let guard = lock(&root)?;
-    let db = root.join(STORE);
-    if metadata(&path)?.is_none() && metadata(&legacy)?.is_some() {
-        upgrade_legacy(&root, &db).await?;
-    }
+        private_dir(&root)?;
+        if metadata(&path)?.is_none() {
+            upgrade_legacy(&root, &db).await?;
+        }
+        guard
+    } else {
+        private_dir(&root)?;
+        lock(&root)?
+    };
     if metadata(&path)?.is_some() {
         ensure!(
             regular_file(&path)?.permissions().mode() & 0o077 == 0,
@@ -418,19 +427,20 @@ async fn upgrade_legacy(root: &Path, db: &Path) -> Result<()> {
     validate_store(&source_db)?;
     ensure!(
         metadata(db)?.is_none(),
-        "Interrupted Matrix state upgrade: {} exists without a session. The legacy state is untouched; remove that directory to retry the upgrade",
+        "Matrix store {} exists without a session next to legacy state; refusing to upgrade. If it is left from an interrupted upgrade, the legacy files are untouched and it can be removed to retry",
         db.display()
     );
     let staging = root.join(STAGING);
     if metadata(&staging)?.is_some() {
-        // Only an earlier, unfinished upgrade writes here, and only copies.
-        fs::remove_dir_all(&staging)?;
+        discard_staging(&staging, &source_db)?;
     }
     create_private_dir(&staging)?;
+    // Headjack kept no separate record of the identity key, so this pins the key
+    // in the copied account. Later starts refuse if it changes.
     let ed25519 = match copy_legacy_store(&source_db, &staging, &legacy).await {
         Ok(key) => key,
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = discard_staging(&staging, &source_db);
             return Err(
                 error.context("Upgrading legacy Matrix state; the legacy files are unchanged")
             );
@@ -475,7 +485,38 @@ async fn copy_legacy_store(source: &Path, db: &Path, legacy: &LegacySession) -> 
         cursor == legacy.sync_token,
         "Legacy JSON and SQLite sync cursors disagree; refusing upgrade"
     );
+    drop(store);
+    // Opening the stores can run schema migrations; persist them before publishing.
+    for entry in fs::read_dir(db)? {
+        File::open(entry?.path())?.sync_all()?;
+    }
+    File::open(db)?.sync_all()?;
     Ok(ed25519)
+}
+
+/// Remove an unfinished upgrade copy without recursing into anything it did not create.
+fn discard_staging(staging: &Path, source: &Path) -> Result<()> {
+    let leftover = || {
+        format!(
+            "Unexpected contents in {}; refusing to remove it",
+            staging.display()
+        )
+    };
+    ensure!(fs::symlink_metadata(staging)?.is_dir(), leftover());
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let journal = name.to_str().is_some_and(|name| {
+            name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
+        });
+        ensure!(
+            entry.file_type()?.is_file() && (journal || metadata(&source.join(&name))?.is_some()),
+            leftover()
+        );
+        fs::remove_file(entry.path())?;
+    }
+    fs::remove_dir(staging)?;
+    Ok(())
 }
 
 #[cfg(test)]
