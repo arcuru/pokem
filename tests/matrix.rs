@@ -282,19 +282,22 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
         "refused upgrades must stay offline"
     );
 
-    // Unknown contents in the staging directory are never removed.
-    fs::create_dir(state.join("db.upgrading")).unwrap();
-    fs::write(state.join("db.upgrading/unknown"), b"keep").unwrap();
-    let foreign = run(command().arg("--daemon").arg("--config").arg(&config)).await;
-    assert!(String::from_utf8_lossy(&foreign.stderr).contains("Unexpected contents"));
-    assert!(state.join("db.upgrading/unknown").exists());
-    fs::remove_file(state.join("db.upgrading/unknown")).unwrap();
-    // A leftover partial copy from an earlier attempt is discarded.
-    fs::write(
-        state.join("db.upgrading/matrix-sdk-crypto.sqlite3"),
-        b"partial",
-    )
-    .unwrap();
+    // Unknown contents in the staging directory are never removed, even next to
+    // files an upgrade writes.
+    let staging = state.join("db.upgrading");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("matrix-sdk-crypto.sqlite3"), b"partial").unwrap();
+    for foreign in ["unknown", "other.sqlite3-wal"] {
+        fs::write(staging.join(foreign), b"keep").unwrap();
+        let refused = run(command().arg("--daemon").arg("--config").arg(&config)).await;
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Unexpected contents"));
+        assert!(staging.join(foreign).exists());
+        assert!(staging.join("matrix-sdk-crypto.sqlite3").exists());
+        fs::remove_file(staging.join(foreign)).unwrap();
+    }
+    // A leftover partial copy from an earlier attempt is discarded below.
+    // A contended start must not touch the directory before it holds the lock.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
     let locked = fs::File::options()
         .read(true)
         .write(true)
@@ -303,6 +306,10 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     locked.try_lock().unwrap();
     let busy = run(command().arg("--daemon").arg("--config").arg(&config)).await;
     assert!(String::from_utf8_lossy(&busy.stderr).contains("already in use"));
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
     drop(locked);
     assert!(server.calls.lock().unwrap().is_empty());
 
@@ -363,6 +370,10 @@ async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     }
     assert_eq!(fs::read_dir(&old_db).unwrap().count(), 2);
     assert!(!state.join("db.upgrading").exists());
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let original = fs::read(&saved_path).unwrap();
     let mut saved: Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(

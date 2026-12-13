@@ -199,8 +199,8 @@ daemon:
 On first start, Pok'em copies state left by earlier, Headjack-based versions
 into the new layout inside the same `state_dir` and keeps using the same Matrix
 device and encryption keys. It never modifies the old `session` file or
-database directory, and it makes no network requests until the copy is
-verified. The upgrade restricts `state_dir` to its owner (mode `0700`).
+database directory, and it does not contact the Matrix homeserver until the
+copy is verified. The upgrade restricts `state_dir` to its owner (mode `0700`).
 
 1. Stop the old daemon and all CLI processes that use its Matrix state. The old
    binary does not honor the new version's exclusive lock, so never run old and

@@ -32,6 +32,7 @@ const STORE: &str = "db";
 const LOCK: &str = ".pokem.lock";
 const LEGACY_SESSION: &str = "session";
 const STAGING: &str = "db.upgrading";
+const CRYPTO_STORE_DATABASE_NAME: &str = "matrix-sdk-crypto.sqlite3";
 
 #[derive(Deserialize, Serialize)]
 struct SavedSession {
@@ -114,7 +115,7 @@ fn validate_store(db: &Path) -> Result<()> {
         fs::symlink_metadata(db)?.is_dir(),
         "Expected a Matrix store directory"
     );
-    for name in [STATE_STORE_DATABASE_NAME, "matrix-sdk-crypto.sqlite3"] {
+    for name in [STATE_STORE_DATABASE_NAME, CRYPTO_STORE_DATABASE_NAME] {
         ensure!(
             regular_file(&db.join(name))?.len() > 0,
             "Empty Matrix store database: {name}"
@@ -167,6 +168,7 @@ async fn account_key(db: &Path, passphrase: &str, session: &MatrixSession) -> Re
         .load_account()
         .await?
         .context("Saved Matrix crypto account missing")?;
+    store.close().await?;
     ensure!(
         account.user_id() == session.meta.user_id && account.device_id() == session.meta.device_id,
         "Matrix crypto account does not match the saved session"
@@ -432,7 +434,7 @@ async fn upgrade_legacy(root: &Path, db: &Path) -> Result<()> {
     );
     let staging = root.join(STAGING);
     if metadata(&staging)?.is_some() {
-        discard_staging(&staging, &source_db)?;
+        discard_staging(&staging)?;
     }
     create_private_dir(&staging)?;
     // Headjack kept no separate record of the identity key, so this pins the key
@@ -440,7 +442,7 @@ async fn upgrade_legacy(root: &Path, db: &Path) -> Result<()> {
     let ed25519 = match copy_legacy_store(&source_db, &staging, &legacy).await {
         Ok(key) => key,
         Err(error) => {
-            let _ = discard_staging(&staging, &source_db);
+            let _ = discard_staging(&staging);
             return Err(
                 error.context("Upgrading legacy Matrix state; the legacy files are unchanged")
             );
@@ -467,6 +469,9 @@ async fn upgrade_legacy(root: &Path, db: &Path) -> Result<()> {
 async fn copy_legacy_store(source: &Path, db: &Path, legacy: &LegacySession) -> Result<String> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        if !store_file(&entry.file_name()) {
+            continue;
+        }
         let mut input = File::open(entry.path())?;
         let mut output = File::create_new(db.join(entry.file_name()))?;
         io::copy(&mut input, &mut output)?;
@@ -485,35 +490,52 @@ async fn copy_legacy_store(source: &Path, db: &Path, legacy: &LegacySession) -> 
         cursor == legacy.sync_token,
         "Legacy JSON and SQLite sync cursors disagree; refusing upgrade"
     );
-    drop(store);
+    store.close().await?;
     // Opening the stores can run schema migrations; persist them before publishing.
     for entry in fs::read_dir(db)? {
-        File::open(entry?.path())?.sync_all()?;
+        match File::open(entry?.path()) {
+            Ok(file) => file.sync_all()?,
+            // SQLite may remove a journal once its last connection closes.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
     }
     File::open(db)?.sync_all()?;
     Ok(ed25519)
 }
 
-/// Remove an unfinished upgrade copy without recursing into anything it did not create.
-fn discard_staging(staging: &Path, source: &Path) -> Result<()> {
-    let leftover = || {
+/// The legacy store files an upgrade copies: the two databases and their SQLite journals.
+fn store_file(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        [STATE_STORE_DATABASE_NAME, CRYPTO_STORE_DATABASE_NAME]
+            .iter()
+            .any(|db| {
+                name.strip_prefix(db)
+                    .is_some_and(|rest| ["", "-wal", "-shm", "-journal"].contains(&rest))
+            })
+    })
+}
+
+/// Remove an unfinished upgrade copy, but only if it holds nothing an upgrade does not write.
+fn discard_staging(staging: &Path) -> Result<()> {
+    let unexpected = || {
         format!(
             "Unexpected contents in {}; refusing to remove it",
             staging.display()
         )
     };
-    ensure!(fs::symlink_metadata(staging)?.is_dir(), leftover());
+    ensure!(fs::symlink_metadata(staging)?.is_dir(), unexpected());
+    let mut files = Vec::new();
     for entry in fs::read_dir(staging)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let journal = name.to_str().is_some_and(|name| {
-            name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
-        });
         ensure!(
-            entry.file_type()?.is_file() && (journal || metadata(&source.join(&name))?.is_some()),
-            leftover()
+            entry.file_type()?.is_file() && store_file(&entry.file_name()),
+            unexpected()
         );
-        fs::remove_file(entry.path())?;
+        files.push(entry.path());
+    }
+    for file in files {
+        fs::remove_file(file)?;
     }
     fs::remove_dir(staging)?;
     Ok(())
