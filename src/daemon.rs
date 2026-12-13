@@ -316,13 +316,19 @@ pub async fn daemon(
                 return Err(e.into());
             }
             let failures = failures.fetch_add(1, Ordering::Relaxed) + 1;
-            // Retries run every 2s; log the first failure, then about once a minute.
+            // Back off to one attempt a minute. The SDK also logs each failed sync,
+            // so the delay bounds both its log lines and ours.
+            let delay = 2u64.saturating_pow(failures.min(6)).min(60);
             if failures == 1 {
-                error!("Matrix sync failed, retrying: {e}");
-            } else if failures.is_multiple_of(30) {
-                warn!(failures, "Matrix sync still failing: {e}");
+                error!(retry_in_s = delay, "Matrix sync failed: {e}");
+            } else {
+                warn!(
+                    failures,
+                    retry_in_s = delay,
+                    "Matrix sync still failing: {e}"
+                );
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
     }
 }
@@ -430,7 +436,15 @@ async fn daemon_poke(
 ) -> anyhow::Result<(Response<Full<Bytes>>, &'static str)> {
     let headers = request.headers().clone();
     let is_get = request.method() == hyper::Method::GET;
-    let mut poke_request = PokeRequest::from_request(request).await?;
+    let Ok(mut poke_request) = PokeRequest::from_request(request).await else {
+        return Ok((
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from("Invalid request")))
+                .unwrap(),
+            "invalid_request",
+        ));
+    };
 
     // The room_id may be URI encoded
     let mut room_id = match urlencoding::decode(&poke_request.topic) {

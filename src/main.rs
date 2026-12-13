@@ -74,14 +74,22 @@ fn get_config_or_default(path: &Option<PathBuf>) -> Config {
 /// Pok'em logs at `info` and its dependencies at `warn` unless `RUST_LOG`
 /// says otherwise. Colours are only used on a terminal.
 fn init_logging() {
-    use tracing_subscriber::{filter::Targets, fmt, prelude::*};
+    use tracing_subscriber::{
+        filter::{LevelFilter, Targets},
+        fmt,
+        prelude::*,
+    };
     let filter = std::env::var("RUST_LOG")
         .ok()
         .and_then(|directives| directives.parse::<Targets>().ok())
         .unwrap_or_else(|| {
+            // Pokem logs failed syncs and sends itself. The SDK repeats each one at
+            // error level, and reports expected 404s for unset account data.
             Targets::new()
                 .with_default(tracing::Level::WARN)
                 .with_target("pokem", tracing::Level::INFO)
+                .with_target("matrix_sdk::sync", LevelFilter::OFF)
+                .with_target("matrix_sdk::http_client", LevelFilter::OFF)
         });
     tracing_subscriber::registry()
         .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
