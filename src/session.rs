@@ -239,10 +239,12 @@ pub async fn open(config: &MatrixConfig) -> Result<(Client, File)> {
             "Matrix crypto identity changed"
         );
         let client = client(&saved.homeserver, &db, &saved.passphrase).await?;
+        let device = saved.user_session.meta.device_id.clone();
         client
             .restore_session(saved.user_session)
             .await
             .context("Restoring saved Matrix session")?;
+        tracing::info!(%device, "Restored Matrix session");
         return Ok((client, guard));
     }
 
@@ -332,9 +334,14 @@ async fn initialize(config: &MatrixConfig, root: &Path, db: &Path) -> Result<Cli
             bail!("{}", inspect());
         }
     };
-    save_new_session(root, db, homeserver, response)
+    let client = save_new_session(root, db, homeserver, response)
         .await
-        .with_context(inspect)
+        .with_context(inspect)?;
+    tracing::info!(
+        device = ?client.device_id(),
+        "Logged in as a new Matrix device"
+    );
+    Ok(client)
 }
 
 async fn save_new_session(

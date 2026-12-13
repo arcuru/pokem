@@ -13,7 +13,7 @@ use crate::utils::*;
 
 use is_terminal::IsTerminal;
 use std::{fs::File, io::Read, path::PathBuf};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -75,9 +75,27 @@ fn get_config_or_default(path: &Option<PathBuf>) -> Config {
     serde_yaml::from_str(&contents).unwrap()
 }
 
+/// Pok'em logs at `info` and its dependencies at `warn` unless `RUST_LOG`
+/// says otherwise. Colours are only used on a terminal.
+fn init_logging() {
+    use tracing_subscriber::{filter::Targets, fmt, prelude::*};
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|directives| directives.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            Targets::new()
+                .with_default(tracing::Level::WARN)
+                .with_target("pokem", tracing::Level::INFO)
+        });
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
+        .with(filter)
+        .init();
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    init_logging();
 
     // Read in the config file
     let args = PokemArgs::parse();
@@ -89,7 +107,10 @@ async fn main() -> anyhow::Result<()> {
 
     if args.daemon {
         // Daemon mode ignores all the other arguments
-        info!("Running in daemon mode");
+        info!(
+            version = env!("CARGO_PKG_VERSION"),
+            "Starting Pok'em daemon"
+        );
         return daemon(config.daemon, config.rooms).await;
     }
 
@@ -145,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    error!("Room: {:?}, Message: {:?}", room, messages);
+    debug!("Room: {:?}, Message: {:?}", room, messages);
 
     // Append any stdin content to the message
     let mut input = String::new();
@@ -194,7 +215,9 @@ async fn main() -> anyhow::Result<()> {
         let bot = connect(matrix).await?;
         GLOBAL_BOT.lock().unwrap().replace(bot.clone());
         // Ping the room
-        return ping_room(&bot, &room, &headers, &messages.join(" "), false).await;
+        return ping_room(&bot, &room, &headers, &messages.join(" "), false)
+            .await
+            .map(|_| ());
     }
 
     return Err(anyhow::anyhow!("Unable to send message"));
@@ -232,7 +255,7 @@ async fn poke_server(
 
     if res.status().is_success() {
         let body = res.text().await?;
-        error!("Response: {:?}", body);
+        debug!("Response: {:?}", body);
         Ok(())
     } else {
         error!("Failed to send message: {:?}", res.status());
