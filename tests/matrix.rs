@@ -191,7 +191,7 @@ fn invite(sender: &str) -> Value {
 }
 
 #[tokio::test]
-async fn migrate_and_run_daemon_with_retained_room_key() {
+async fn upgrade_legacy_state_and_run_daemon_with_retained_room_key() {
     const ALLOWED: &str = "!large:spike.invalid";
     const DENIED: &str = "!denied:spike.invalid";
     const OPERATOR: &str = "@operator:spike.invalid";
@@ -222,61 +222,65 @@ async fn migrate_and_run_daemon_with_retained_room_key() {
     }).await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let src = tmp.path().join("snapshot");
-    let dest = tmp.path().join("migrated");
-    let old_db = src.join("old-db");
-    fs::DirBuilder::new().mode(0o700).create(&src).unwrap();
+    let state = tmp.path().join("state");
+    let old_db = state.join("old-db");
+    // Headjack created world-readable state; the upgrade tightens it.
+    fs::DirBuilder::new().mode(0o755).create(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir(&old_db).unwrap();
     fs::write(old_db.join("matrix-sdk-state.sqlite3"), STATE_BYTES).unwrap();
     fs::write(old_db.join("matrix-sdk-crypto.sqlite3"), CRYPTO_BYTES).unwrap();
-    let legacy = json!({"client_session":{"homeserver":server.url,"db_path":"/elsewhere/original/old-db","passphrase":"legacy-fixture-passphrase"},"user_session":{"user_id":USER,"device_id":"POKEMPROBE","access_token":TOKEN},"sync_token":"legacy-next"}).to_string();
-    fs::write(src.join("session"), &legacy).unwrap();
-    let src_config = config(tmp.path(), &src, &server);
-    let output = run(command().arg("--daemon").arg("--config").arg(src_config)).await;
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Legacy Matrix state"));
-    assert!(!src.join(".pokem.lock").exists());
+    let legacy_with = |cursor: &str| {
+        json!({"client_session":{"homeserver":server.url,"db_path":"/elsewhere/original/old-db","passphrase":"legacy-fixture-passphrase"},"user_session":{"user_id":USER,"device_id":"POKEMPROBE","access_token":TOKEN},"sync_token":cursor}).to_string()
+    };
+    let legacy = legacy_with("legacy-next");
+    let config = config(tmp.path(), &state, &server);
+    let saved_path = state.join("pokem-session.json");
+    let unchanged = |legacy: &str| {
+        assert_eq!(fs::read_to_string(state.join("session")).unwrap(), legacy);
+        assert_eq!(
+            fs::read(old_db.join("matrix-sdk-state.sqlite3")).unwrap(),
+            STATE_BYTES
+        );
+        assert_eq!(
+            fs::read(old_db.join("matrix-sdk-crypto.sqlite3")).unwrap(),
+            CRYPTO_BYTES
+        );
+        assert!(!saved_path.exists());
+    };
 
-    success(run(command().arg("--migrate-legacy-state").arg(&src).arg(&dest)).await);
-    let refusal = run(command().arg("--migrate-legacy-state").arg(&src).arg(&dest)).await;
-    assert!(String::from_utf8_lossy(&refusal.stderr).contains("new destination"));
+    let stale = legacy_with("stale-cursor");
+    fs::write(state.join("session"), &stale).unwrap();
+    let mismatch = run(command().arg("--daemon").arg("--config").arg(&config)).await;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("sync cursors disagree"));
+    unchanged(&stale);
+    assert!(!state.join("db").exists() && !state.join("db.upgrading").exists());
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    fs::write(state.join("session"), &legacy).unwrap();
+    fs::create_dir(state.join("db")).unwrap();
+    let interrupted = run(command().arg("--daemon").arg("--config").arg(&config)).await;
+    assert!(
+        String::from_utf8_lossy(&interrupted.stderr).contains("Interrupted Matrix state upgrade")
+    );
+    unchanged(&legacy);
+    fs::remove_dir(state.join("db")).unwrap();
     assert!(
         server.calls.lock().unwrap().is_empty(),
-        "migration must be offline"
-    );
-    assert_eq!(fs::read_to_string(src.join("session")).unwrap(), legacy);
-    assert_eq!(
-        fs::read(old_db.join("matrix-sdk-state.sqlite3")).unwrap(),
-        STATE_BYTES
-    );
-    assert_eq!(
-        fs::read(old_db.join("matrix-sdk-crypto.sqlite3")).unwrap(),
-        CRYPTO_BYTES
+        "refused upgrades must stay offline"
     );
 
-    let saved_path = dest.join("session");
-    let original = fs::read(&saved_path).unwrap();
-    let mut saved: Value = serde_json::from_slice(&original).unwrap();
-    assert_eq!(
-        saved["ed25519"],
-        "/Gp8WZjDVTRPQNnSxcFMeO+ofxVHd1uipoBywfzLhjk"
-    );
-    assert_eq!(
-        fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    saved["passphrase"] = json!("deliberately-wrong");
-    fs::write(&saved_path, saved.to_string()).unwrap();
-    let config = config(tmp.path(), &dest, &server);
-    let invalid = run(command().arg("--daemon").arg("--config").arg(&config)).await;
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Opening saved Matrix crypto store"));
-    assert!(server.calls.lock().unwrap().is_empty());
-    fs::write(&saved_path, original).unwrap();
-
+    // A leftover partial copy from an earlier attempt is discarded.
+    fs::create_dir(state.join("db.upgrading")).unwrap();
+    fs::write(state.join("db.upgrading/partial"), b"partial").unwrap();
     let locked = fs::File::options()
         .read(true)
         .write(true)
-        .open(dest.join(".pokem.lock"))
+        .open(state.join(".pokem.lock"))
         .unwrap();
     locked.try_lock().unwrap();
     let busy = run(command().arg("--daemon").arg("--config").arg(&config)).await;
@@ -312,7 +316,8 @@ async fn migrate_and_run_daemon_with_retained_room_key() {
     })
     .await;
     daemon.kill().await.unwrap();
-    let calls = server.calls.lock().unwrap();
+    // Take the calls so later runs can check they stay offline.
+    let calls: Vec<Call> = server.calls.lock().unwrap().drain(..).collect();
     assert!(
         observed.is_ok(),
         "expected leave and response to encrypted info command; got {calls:?}"
@@ -329,6 +334,29 @@ async fn migrate_and_run_daemon_with_retained_room_key() {
             .as_deref(),
         Some("legacy-next")
     );
+
+    assert_eq!(fs::read_to_string(state.join("session")).unwrap(), legacy);
+    assert_eq!(
+        fs::read(old_db.join("matrix-sdk-crypto.sqlite3")).unwrap(),
+        CRYPTO_BYTES
+    );
+    assert!(!state.join("db.upgrading").exists());
+    let original = fs::read(&saved_path).unwrap();
+    let mut saved: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        saved["ed25519"],
+        "/Gp8WZjDVTRPQNnSxcFMeO+ofxVHd1uipoBywfzLhjk"
+    );
+    assert_eq!(
+        fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    saved["passphrase"] = json!("deliberately-wrong");
+    fs::write(&saved_path, saved.to_string()).unwrap();
+    let invalid = run(command().arg("--daemon").arg("--config").arg(&config)).await;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Opening saved Matrix crypto store"));
+    assert!(server.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -377,7 +405,7 @@ async fn password_login_then_restore_cursor_tags_and_send() {
     let rejected = run(&mut start("nope")).await;
     assert!(!rejected.status.success());
     assert!(!state.join("db").exists(), "rejection left a partial store");
-    assert!(!state.join("session").exists());
+    assert!(!state.join("pokem-session.json").exists());
     let diagnostic = String::from_utf8_lossy(&rejected.stderr);
     assert!(
         diagnostic.contains("password login was rejected"),
@@ -476,7 +504,7 @@ async fn ambiguous_login_is_not_retried_or_discarded() {
         "{diagnostic}"
     );
     assert!(state.join("db").is_dir());
-    assert!(!state.join("session").exists());
+    assert!(!state.join("pokem-session.json").exists());
 
     let calls = server.calls.lock().unwrap().len();
     let refused = run(&mut start()).await;
@@ -503,12 +531,18 @@ async fn incomplete_state_never_falls_back_to_login() {
     };
     let output = run(&mut start()).await;
     assert!(String::from_utf8_lossy(&output.stderr).contains("state exists without a session"));
-    fs::write(state.join("session"), b"broken JSON").unwrap();
+    fs::write(state.join("pokem-session.json"), b"broken JSON").unwrap();
+    fs::set_permissions(
+        state.join("pokem-session.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let output = run(&mut start()).await;
     assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Matrix session file"));
+    fs::remove_file(state.join("pokem-session.json")).unwrap();
     fs::write(state.join("session"), b"{}").unwrap();
     let output = run(&mut start()).await;
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Legacy Matrix state"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Matrix session file"));
     assert!(server.calls.lock().unwrap().is_empty());
     assert!(!state.join("db").exists());
 }
