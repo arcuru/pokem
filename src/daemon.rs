@@ -11,11 +11,13 @@ use matrix_sdk::Room;
 
 use serde::Deserialize;
 use tokio::sync::RwLock;
-use tracing::{debug, error};
+use tracing::{debug, error, info, warn};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use http_body_util::BodyExt;
 use http_body_util::Full;
@@ -141,8 +143,8 @@ pub async fn daemon(
         }
     };
 
-    // We create a TcpListener and bind it to 127.0.0.1:3000
     let listener = TcpListener::bind(addr).await?;
+    info!(addr = %listener.local_addr()?, "Listening for HTTP pokes");
 
     // Login to the bot and store it
     let matrix_config = GLOBAL_CONFIG
@@ -191,11 +193,14 @@ pub async fn daemon(
             )
             .await
             {
-                error!("Failed to send message: {:?}", e);
+                info!(
+                    source = "command",
+                    outcome = poke_error_kind(&e),
+                    "Poke not delivered"
+                );
                 if can_message_room(&room).await {
                     room.send(RoomMessageEventContent::text_plain(format!(
-                        "Failed to send message: {:?}",
-                        e
+                        "Failed to send message: {e}"
                     )))
                     .await
                     .expect("Failed to send message");
@@ -268,9 +273,10 @@ pub async fn daemon(
             let (stream, _) = match listener.accept().await {
                 Ok(result) => result,
                 Err(err) => {
+                    // Usually transient (e.g. out of file descriptors). Keep serving.
                     error!("Error accepting connection: {:?}", err);
-                    error!("Exiting daemon");
-                    return;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
                 }
             };
 
@@ -282,10 +288,14 @@ pub async fn daemon(
             let cloned_rooms = rooms.clone();
             tokio::task::spawn(async move {
                 if let Err(err) = http1::Builder::new()
-                    .serve_connection(io, service_fn(|req| daemon_poke(req, cloned_rooms.clone())))
+                    .serve_connection(
+                        io,
+                        service_fn(|req| handle_request(req, cloned_rooms.clone())),
+                    )
                     .await
                 {
-                    eprintln!("Error serving connection: {:?}", err);
+                    // Usually a client that disconnected or sent a malformed request.
+                    debug!("Error serving connection: {:?}", err);
                 }
             });
         }
@@ -293,16 +303,25 @@ pub async fn daemon(
 
     // Run the bot and block
     // It never exits
+    // Shared with the sync callback, which logs recovery and resets it.
+    let failures = Arc::new(AtomicU32::new(0));
     loop {
-        if let Err(e) = bot.run().await {
+        if let Err(e) = bot.run(failures.clone()).await {
             use matrix_sdk::ruma::api::error::ErrorKind;
             if matches!(
                 e.client_api_error_kind(),
                 Some(ErrorKind::UnknownToken(_) | ErrorKind::MissingToken)
             ) {
+                error!("Matrix session is no longer valid, exiting: {e}");
                 return Err(e.into());
             }
-            error!("Matrix sync failed, retrying: {e}");
+            let failures = failures.fetch_add(1, Ordering::Relaxed) + 1;
+            // Retries run every 2s; log the first failure, then about once a minute.
+            if failures == 1 {
+                error!("Matrix sync failed, retrying: {e}");
+            } else if failures.is_multiple_of(30) {
+                warn!(failures, "Matrix sync still failing: {e}");
+            }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     }
@@ -314,7 +333,8 @@ async fn set_command(_: matrix_sdk::ruma::OwnedUserId, msg: String, room: Room) 
     let command = msg.trim_start_matches(&get_command_prefix());
     let key = command.split_whitespace().nth(1).unwrap_or_default();
     let value = command.split_whitespace().nth(2).unwrap_or_default();
-    error!("Setting room config: {} {}", key, value);
+    // Never log the value: for `auth` it is the room's token.
+    info!(room = %room.room_id(), key, "Setting room config");
 
     let response = match key {
         "block" => {
@@ -374,11 +394,40 @@ Current values:\n- block: {}{}",
     Ok(())
 }
 
+/// Serve one HTTP request and log its outcome.
+///
+/// The log line records the method, status, outcome and latency only: room
+/// names, tokens and message contents stay out of the logs.
+async fn handle_request(
+    request: Request<hyper::body::Incoming>,
+    rooms: Arc<RwLock<Option<HashMap<String, String>>>>,
+) -> anyhow::Result<Response<Full<Bytes>>> {
+    let start = Instant::now();
+    let method = request.method().clone();
+    let result = daemon_poke(request, rooms).await;
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok((response, outcome)) => {
+            let status = response.status().as_u16();
+            if method == hyper::Method::GET {
+                debug!(%method, status, outcome, elapsed_ms, "HTTP request");
+            } else {
+                info!(%method, status, outcome, elapsed_ms, "HTTP request");
+            }
+            Ok(response)
+        }
+        Err(e) => {
+            warn!(%method, elapsed_ms, "HTTP request failed: {e:#}");
+            Err(e)
+        }
+    }
+}
+
 /// Poke the room from an http request
 async fn daemon_poke(
     request: Request<hyper::body::Incoming>,
     rooms: Arc<RwLock<Option<HashMap<String, String>>>>,
-) -> anyhow::Result<Response<Full<Bytes>>> {
+) -> anyhow::Result<(Response<Full<Bytes>>, &'static str)> {
     let headers = request.headers().clone();
     let is_get = request.method() == hyper::Method::GET;
     let mut poke_request = PokeRequest::from_request(request).await?;
@@ -538,16 +587,19 @@ async fn daemon_poke(
 </html>
             "#
         .to_string();
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .body(Full::new(Bytes::from(page)))
-            .unwrap());
+        return Ok((
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(page)))
+                .unwrap(),
+            "web_ui",
+        ));
     }
 
     // Get a copy of the bot
     let bot = GLOBAL_BOT.lock().unwrap().as_ref().unwrap().clone();
 
-    if let Err(e) = ping_room(
+    match ping_room(
         &bot,
         &room_id,
         &headers,
@@ -556,15 +608,26 @@ async fn daemon_poke(
     )
     .await
     {
-        error!("Failed to send message: {:?}", e);
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from_static(b"Failed to send message")))
-            .unwrap());
+        Ok(delivery) => Ok((
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(b"OK")))
+                .unwrap(),
+            delivery.kind(),
+        )),
+        Err(e) => {
+            let outcome = poke_error_kind(&e);
+            if outcome == "send_failed" {
+                // Matrix rejected or failed the send: worth an operator's attention.
+                error!("Failed to send message: {e:#}");
+            }
+            Ok((
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::from_static(b"Failed to send message")))
+                    .unwrap(),
+                outcome,
+            ))
+        }
     }
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Full::new(Bytes::from_static(b"OK")))
-        .unwrap())
 }

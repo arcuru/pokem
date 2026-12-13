@@ -1,7 +1,10 @@
 use std::{
     fs::File,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -15,10 +18,10 @@ use matrix_sdk::{
         },
         OwnedUserId,
     },
-    Client, Room, RoomMemberships, RoomState,
+    Client, LoopCtrl, Room, RoomMemberships, RoomState,
 };
 use regex::Regex;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::{config::MatrixConfig, session};
 
@@ -193,11 +196,26 @@ impl Bot {
     pub async fn sync(&self) -> anyhow::Result<()> {
         // SDK persists the cursor in the same SQLite update as the associated room state.
         self.client.sync_once(sync_settings()).await?;
+        info!("Initial Matrix sync complete");
         Ok(())
     }
 
-    pub async fn run(&self) -> matrix_sdk::Result<()> {
-        self.client.sync(sync_settings()).await
+    /// Sync until an error. `failures` counts consecutive failed attempts; the
+    /// first successful response after a failure logs the recovery and resets it.
+    pub async fn run(&self, failures: Arc<AtomicU32>) -> matrix_sdk::Result<()> {
+        self.client
+            .sync_with_result_callback(sync_settings(), move |result| {
+                let failures = failures.clone();
+                async move {
+                    result?;
+                    let failed = failures.swap(0, Ordering::Relaxed);
+                    if failed > 0 {
+                        info!(failures = failed, "Matrix sync recovered");
+                    }
+                    Ok(LoopCtrl::Continue)
+                }
+            })
+            .await
     }
 }
 

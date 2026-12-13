@@ -8,7 +8,7 @@ use matrix_sdk::ruma::events::tag::TagInfo;
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::{Room, RoomMemberships, RoomState};
 
-use tracing::{error, info};
+use tracing::{debug, info, warn};
 
 use hyper::HeaderMap;
 
@@ -64,7 +64,7 @@ pub async fn get_room_config(room: &Room) -> RoomConfig {
             if config.auth.is_some() {
                 // We only want one auth token, this is a warning
                 // It probably means we failed to remove a token on a change
-                error!(
+                warn!(
                     "Multiple Auth Tokens set for room: {}",
                     room.room_id().as_str()
                 );
@@ -84,7 +84,7 @@ pub async fn get_room_config(room: &Room) -> RoomConfig {
             if config.auth.is_some() {
                 // We only want one password, this is a warning
                 // It probably means we failed to remove a password on a password change
-                error!(
+                warn!(
                     "Multiple Auth Tokens set for room: {}",
                     room.room_id().as_str()
                 );
@@ -119,7 +119,7 @@ pub fn get_command_prefix() -> String {
 pub async fn can_message_room(room: &Room) -> bool {
     // Always send to the example room
     if room.room_id().as_str() == "!JYrjsPjErpFSDdpwpI:jackson.dev" {
-        error!("Sending to example room");
+        debug!("Sending to example room");
         return true;
     }
 
@@ -130,7 +130,7 @@ pub async fn can_message_room(room: &Room) -> bool {
         .unwrap_or_default()
         .is_some_and(|x| x.contains_key(&"dev.pokem.block".into()))
     {
-        error!(
+        debug!(
             "Blocked from sending messages to {}",
             room.room_id().as_str()
         );
@@ -168,6 +168,61 @@ pub async fn send_help(room: &Room) {
     }
 }
 
+/// Why a poke was not delivered. Kept coarse so logs can count outcomes
+/// without recording room names, tokens or message contents.
+#[derive(Debug)]
+pub enum PokeError {
+    RoomNotFound,
+    JoinTimeout,
+    Unauthorized,
+}
+
+impl PokeError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PokeError::RoomNotFound => "room_not_found",
+            PokeError::JoinTimeout => "join_timeout",
+            PokeError::Unauthorized => "unauthorized",
+        }
+    }
+}
+
+impl std::fmt::Display for PokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PokeError::RoomNotFound => "Failed to find room",
+            PokeError::JoinTimeout => "Failed to join room",
+            PokeError::Unauthorized => "Incorrect Authentication Token",
+        })
+    }
+}
+
+impl std::error::Error for PokeError {}
+
+/// Classify a `ping_room` error for logging.
+pub fn poke_error_kind(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<PokeError>()
+        .map_or("send_failed", PokeError::kind)
+}
+
+/// What happened to a poke that was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Sent,
+    /// The room has blocked Pok'em; the message is dropped.
+    Blocked,
+}
+
+impl Delivery {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Delivery::Sent => "sent",
+            Delivery::Blocked => "blocked",
+        }
+    }
+}
+
 /// Send a message to a room.
 pub async fn ping_room(
     bot: &Bot,
@@ -175,22 +230,17 @@ pub async fn ping_room(
     headers: &HeaderMap,
     message: &str,
     mention_room: bool,
-) -> anyhow::Result<()> {
-    let r = get_room_from_name(bot, room_id).await;
-    if r.is_none() {
-        error!("Failed to find room with name: {}", room_id);
-        return Err(anyhow::anyhow!(
-            "Failed to find room with name: {}",
-            room_id
-        ));
-    }
-    let r = r.unwrap();
+) -> anyhow::Result<Delivery> {
+    let Some(r) = get_room_from_name(bot, room_id).await else {
+        debug!("Failed to find room with name: {}", room_id);
+        return Err(PokeError::RoomNotFound.into());
+    };
 
     // If we're in an invited state, we need to wait for the invite to be accepted
     let mut delay = 2;
     while r.state() == RoomState::Invited {
         if delay > 60 {
-            return Err(anyhow::anyhow!("Failed to join room"));
+            return Err(PokeError::JoinTimeout.into());
         }
         tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         delay *= 2;
@@ -204,7 +254,7 @@ pub async fn ping_room(
     if let Ok(cleaned_msg) = validate_authentication(room_config, headers, &msg) {
         msg = cleaned_msg;
     } else {
-        return Err(anyhow::anyhow!("Incorrect Authentication Token"));
+        return Err(PokeError::Unauthorized.into());
     }
 
     // Get the message formatting
@@ -213,14 +263,13 @@ pub async fn ping_room(
         msg = msg.add_mentions(Mentions::with_room_mention());
     }
 
-    if can_message_room(&r).await {
-        if let Err(e) = r.send(msg).await {
-            return Err(anyhow::anyhow!("Failed to send message: {}", e));
-        }
-    } else {
-        error!("Failed to send message");
+    if !can_message_room(&r).await {
+        return Ok(Delivery::Blocked);
     }
-    Ok(())
+    if let Err(e) = r.send(msg).await {
+        return Err(anyhow::anyhow!("Failed to send message: {}", e));
+    }
+    Ok(Delivery::Sent)
 }
 
 /// Get the appropriate message formatting.
@@ -248,7 +297,7 @@ fn format_message(headers: &HeaderMap, msg: &str) -> RoomMessageEventContent {
         "markdown" => RoomMessageEventContent::text_markdown(msg),
         "plain" => RoomMessageEventContent::text_plain(msg),
         _ => {
-            error!("Unknown format: {}", format);
+            debug!("Unknown format: {}", format);
             RoomMessageEventContent::text_markdown(msg)
         }
     }
@@ -310,7 +359,7 @@ pub async fn get_room_from_name(bot: &Bot, name: &str) -> Option<Room> {
         }
         return None;
     }
-    error!("Failed to find room: {}", name);
+    debug!("Failed to find room: {}", name);
     None
 }
 
@@ -360,7 +409,7 @@ async fn should_leave_room(room: &Room) -> bool {
     if let Ok(members) = room.members(RoomMemberships::ACTIVE).await {
         // We'd be the only member
         if members.len() == 1 {
-            error!("Found empty room");
+            info!("Found empty room");
             true
         } else {
             false
@@ -376,7 +425,7 @@ pub async fn connect(config: MatrixConfig) -> anyhow::Result<Bot> {
 
     // React to invites.
     bot.join_rooms_callback(|room: matrix_sdk::Room| async move {
-        error!("Joined room: {}", room.room_id().as_str());
+        info!("Joined room: {}", room.room_id().as_str());
         if can_message_room(&room).await {
             room.send(RoomMessageEventContent::text_markdown(
                 "Welcome to Pok'em!\n\nSend `!pokem help` to see available commands.",
