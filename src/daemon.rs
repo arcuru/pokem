@@ -26,7 +26,7 @@ use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::StatusCode;
-use hyper::{Request, Response};
+use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
@@ -415,10 +415,10 @@ async fn handle_request(
     match result {
         Ok((response, outcome)) => {
             let status = response.status().as_u16();
-            if method == hyper::Method::GET {
-                debug!(%method, status, outcome, elapsed_ms, "HTTP request");
-            } else {
+            if matches!(method, Method::POST | Method::PUT) {
                 info!(%method, status, outcome, elapsed_ms, "HTTP request");
+            } else {
+                debug!(%method, status, outcome, elapsed_ms, "HTTP request");
             }
             Ok(response)
         }
@@ -435,7 +435,7 @@ async fn daemon_poke(
     rooms: Arc<RwLock<Option<HashMap<String, String>>>>,
 ) -> anyhow::Result<(Response<Full<Bytes>>, &'static str)> {
     let headers = request.headers().clone();
-    let is_get = request.method() == hyper::Method::GET;
+    let serve_web_ui = matches!(*request.method(), Method::GET | Method::HEAD);
     let Ok(mut poke_request) = PokeRequest::from_request(request).await else {
         return Ok((
             Response::builder()
@@ -504,9 +504,8 @@ async fn daemon_poke(
         }
     };
 
-    // If it's a GET request, we'll serve a WebUI
-    if is_get {
-        // Create the webpage with the room id filled in
+    // Serve the same response for GET and HEAD; Hyper omits the body for HEAD.
+    if serve_web_ui {
         let page = r#"
 <!DOCTYPE html>
 <html lang="en">
@@ -643,5 +642,84 @@ async fn daemon_poke(
                 outcome,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::instrument::WithSubscriber;
+
+    async fn request(raw: &[u8]) -> (String, String) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut logs = tempfile::tempfile().unwrap();
+        let writer = logs.try_clone().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let rooms = Arc::new(RwLock::new(None));
+        let server = http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(server),
+                service_fn(|req| handle_request(req, rooms.clone())),
+            )
+            .with_subscriber(subscriber);
+        let client = async {
+            client.write_all(raw).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let (result, response) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let mut events = String::new();
+        logs.rewind().unwrap();
+        logs.read_to_string(&mut events).unwrap();
+        (response, events)
+    }
+
+    #[tokio::test]
+    async fn head_serves_web_ui_headers_and_logs_at_debug() {
+        // No Matrix bot is configured: falling through to the poke path would panic.
+        let (response, logs) = request(b"HEAD / HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        assert!(body.is_empty(), "HEAD sent a body");
+        assert!(
+            logs.contains(
+                "DEBUG pokem::daemon: HTTP request method=HEAD status=200 outcome=\"web_ui\" elapsed_ms="
+            ),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_attempt_logs_at_info() {
+        // Invalid UTF-8 exercises a rejected poke without contacting Matrix.
+        let (response, logs) = request(
+            b"POST /fixture-room HTTP/1.1\r\nConnection: close\r\nAuthorization: Bearer fixture-secret\r\nContent-Length: 13\r\n\r\nfixture-body\xff",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+        assert!(
+            logs.contains(
+                "INFO pokem::daemon: HTTP request method=POST status=400 outcome=\"invalid_request\" elapsed_ms="
+            ),
+            "{logs}"
+        );
+        assert!(!logs.contains("fixture-"), "{logs}");
     }
 }
