@@ -12,7 +12,8 @@ tasks:
   ci:local:
     desc: Run CI locally
     aliases: [ci, check]
-    deps: [doc, fmt, test, nix:check, nix:build, clippy, pre-commit, build]
+    # nix:check runs the pre-commit hooks on an isolated source copy.
+    deps: [doc, fmt:check, test, nix:check, nix:build, clippy, build]
   nix:check:
     desc: Run Nix CI checks
     sources:
@@ -29,8 +30,13 @@ tasks:
       - ./**/*.rs
     cmd: cargo clippy
   pre-commit:
-    desc: Run pre-commit
+    desc: Run pre-commit hooks (may rewrite files)
     cmd: pre-commit run --all-files --show-diff-on-failure
+  fmt:check:
+    desc: Check Rust and Nix formatting without changing files
+    cmds:
+      - cargo fmt --all -- --check
+      - alejandra --check .
   fmt:
     desc: Run all formatters
     sources:
