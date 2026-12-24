@@ -21,14 +21,17 @@ in {
       default = {};
       example = literalExpression ''
         {
-            homeserver_url = "https://matrix.jackson.dev";
+          matrix = {
+            homeserver_url = "https://matrix.example.org";
             username = "pokem";
-            password = "hunter2";
-            allow_list = "@me:matrix.org|@myfriend:matrix.org";
+            allow_list = "@me:example.org|@myfriend:example.org";
+          };
         }
       '';
       description = ''
-        Configuration file for pokem. See the pokem documentation for more info.
+        Configuration for pokem. These settings are written to the Nix store;
+        do not include passwords or other secrets. See the pokem documentation
+        for first-time Matrix login.
       '';
     };
   };

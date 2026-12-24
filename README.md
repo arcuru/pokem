@@ -307,12 +307,17 @@ Import the module into your home-manager config and you can configure `pokem` al
   imports = [ inputs.pokem.homeManagerModules.default ];
   services.pokem = {
     enable = true;
-    settings = {
-        homeserver_url = "https://matrix.jackson.dev";
-        username = "pokem";
-        password = "hunter2";
-        allow_list = "@me:matrix.org|@myfriend:matrix.org";
+    settings.matrix = {
+      homeserver_url = "https://matrix.example.org";
+      username = "pokem";
+      allow_list = "@me:example.org|@myfriend:example.org";
     };
   };
 }
 ```
+
+Home Manager writes `services.pokem.settings` to the Nix store. Do not put
+passwords or other secrets there. If no Matrix session exists yet, stop the
+service and run `pokem --daemon` interactively with the same configuration and
+state directory as the service so you can enter the password at the prompt.
+Once the session is saved, stop the interactive daemon and start the service.
