@@ -8,7 +8,7 @@ mod session;
 mod utils;
 
 use crate::config::*;
-use crate::daemon::daemon;
+use crate::daemon::{daemon, daemon_settings};
 use crate::utils::*;
 
 use is_terminal::IsTerminal;
@@ -44,31 +44,27 @@ struct PokemArgs {
 }
 
 /// Get the config from the file or load the default config
-fn get_config_or_default(path: &Option<PathBuf>) -> Config {
-    let mut file = {
-        if let Some(config) = path {
-            match File::open(config) {
-                Ok(file) => file,
-                Err(_) => {
-                    return Config::default();
-                }
-            }
-        } else {
-            let mut config = dirs::config_dir().unwrap();
-            config.push("pokem");
-            config.push("config.yaml");
-            match File::open(config) {
-                Ok(file) => file,
-                Err(_) => {
-                    return Config::default();
-                }
-            }
-        }
+fn get_config_or_default(path: Option<PathBuf>) -> anyhow::Result<Config> {
+    let path = path.unwrap_or_else(|| dirs::config_dir().unwrap().join("pokem/config.yaml"));
+    let Ok(mut file) = File::open(&path) else {
+        return Ok(Config::default());
     };
     let mut contents = String::new();
-    file.read_to_string(&mut contents).unwrap();
+    file.read_to_string(&mut contents).map_err(|err| {
+        anyhow::anyhow!(
+            "Could not read configuration file {} as UTF-8: {}",
+            path.display(),
+            err.kind()
+        )
+    })?;
 
-    serde_yaml::from_str(&contents).unwrap()
+    serde_yaml::from_str(&contents).map_err(|err| {
+        // The parser's message may contain configuration values, including credentials.
+        let location = err.location().map_or_else(String::new, |loc| {
+            format!(" at line {}, column {}", loc.line(), loc.column())
+        });
+        anyhow::anyhow!("Invalid YAML configuration in {}{location}", path.display())
+    })
 }
 
 /// Pok'em logs at `info` and its dependencies at `warn` unless `RUST_LOG`
@@ -103,16 +99,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Read in the config file
     let args = PokemArgs::parse();
-    let config: Config = get_config_or_default(&args.config);
+    let config = get_config_or_default(args.config)?;
     *GLOBAL_CONFIG.lock().unwrap() = Some(config.clone());
 
     if args.daemon {
         // Daemon mode ignores all the other arguments
+        let (addr, matrix) = daemon_settings(config.daemon, config.matrix)?;
         info!(
             version = env!("CARGO_PKG_VERSION"),
             "Starting Pok'em daemon"
         );
-        return daemon(config.daemon, config.rooms).await;
+        return daemon(addr, matrix, config.rooms).await;
     }
 
     let headers = {

@@ -16,7 +16,7 @@ pub struct ServerConfig {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Default, Deserialize, Clone)]
 pub struct DaemonConfig {
     /// IP to bind on.
     /// Defaults to 0.0.0.0
