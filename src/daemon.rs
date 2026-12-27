@@ -123,38 +123,36 @@ impl PokeRequest {
     }
 }
 
+/// Validate daemon settings without binding a socket or contacting Matrix.
+pub fn daemon_settings(
+    config: Option<DaemonConfig>,
+    matrix: Option<MatrixConfig>,
+) -> anyhow::Result<(SocketAddr, MatrixConfig)> {
+    let matrix = matrix.context("Daemon mode requires a `matrix` section in the configuration")?;
+    let config = config.unwrap_or_default();
+    let ip_addr: IpAddr = config
+        .addr
+        .as_deref()
+        .unwrap_or("0.0.0.0")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("`daemon.addr` must be an IPv4 or IPv6 address"))?;
+    Ok((
+        SocketAddr::from((ip_addr, config.port.unwrap_or(80))),
+        matrix,
+    ))
+}
+
 /// Run in daemon mode
 /// This binds to a port and listens for incoming requests, and sends them to the Matrix room
 pub async fn daemon(
-    config: Option<DaemonConfig>,
+    addr: SocketAddr,
+    matrix_config: MatrixConfig,
     rooms: Option<HashMap<String, String>>,
 ) -> anyhow::Result<()> {
-    let addr = {
-        if let Some(daemon) = &config {
-            let ip_addr: IpAddr = daemon
-                .addr
-                .clone()
-                .unwrap_or("0.0.0.0".to_string())
-                .parse()
-                .expect("Invalid IP address");
-            SocketAddr::from((ip_addr, daemon.port.unwrap_or(80)))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 80))
-        }
-    };
-
     let listener = TcpListener::bind(addr).await?;
     info!(addr = %listener.local_addr()?, "Listening for HTTP pokes");
 
     // Login to the bot and store it
-    let matrix_config = GLOBAL_CONFIG
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .matrix
-        .clone()
-        .unwrap();
     let bot = connect(matrix_config).await?;
     GLOBAL_BOT.lock().unwrap().replace(bot.clone());
 
@@ -652,6 +650,30 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tracing::instrument::WithSubscriber;
+
+    #[test]
+    fn daemon_settings_require_matrix_even_with_default_address() {
+        let error = daemon_settings(None, None).unwrap_err();
+        assert!(error.to_string().contains("requires a `matrix` section"));
+    }
+
+    #[test]
+    fn daemon_settings_accept_defaults_and_explicit_ipv6() {
+        let config: Config = serde_yaml::from_str(
+            "matrix:\n  homeserver_url: https://matrix.invalid\n  username: fixture\n",
+        )
+        .unwrap();
+        let (addr, matrix) = daemon_settings(config.daemon, config.matrix).unwrap();
+        assert_eq!(addr, "0.0.0.0:80".parse().unwrap());
+        assert_eq!(matrix.username, "fixture");
+
+        let config = DaemonConfig {
+            addr: Some("::1".into()),
+            port: Some(0),
+        };
+        let (addr, _) = daemon_settings(Some(config), Some(matrix)).unwrap();
+        assert_eq!(addr, "[::1]:0".parse().unwrap());
+    }
 
     async fn request(raw: &[u8]) -> (String, String) {
         let (mut client, server) = tokio::io::duplex(4096);
