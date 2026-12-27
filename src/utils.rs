@@ -424,16 +424,19 @@ pub async fn connect(config: MatrixConfig) -> anyhow::Result<Bot> {
     let bot = Bot::login(config).await?;
 
     // React to invites.
-    bot.join_rooms_callback(|room: matrix_sdk::Room| async move {
-        info!("Joined room: {}", room.room_id().as_str());
-        if can_message_room(&room).await {
-            room.send(RoomMessageEventContent::text_markdown(
-                "Welcome to Pok'em!\n\nSend `!pokem help` to see available commands.",
-            ))
-            .await
-            .expect("Failed to send message");
+    let prefix = bot.command_prefix();
+    let welcome = format!("Welcome to Pok'em!\n\nSend `{prefix}help` to see available commands.");
+    bot.join_rooms_callback(move |room: matrix_sdk::Room| {
+        let welcome = welcome.clone();
+        async move {
+            info!("Joined room: {}", room.room_id().as_str());
+            if can_message_room(&room).await {
+                room.send(RoomMessageEventContent::text_markdown(welcome))
+                    .await
+                    .expect("Failed to send message");
+            }
+            send_help(&room).await;
         }
-        send_help(&room).await;
     });
 
     // Do not proceed with stale data if initial sync fails.

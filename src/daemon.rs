@@ -210,24 +210,37 @@ pub async fn daemon(
     );
 
     // Block Pok'em from sending messages to this room
+    let prefix = bot.command_prefix();
+    let blocked = format!(
+        "Pok'em has been blocked from sending messages to this room.\nSend `{prefix}unblock` to allow messages again."
+    );
     bot.register_text_command(
         "block",
         None,
         "Block Pok'em from sending messages to this room",
-        |_, _, room| async move {
-            if can_message_room(&room).await {
-                // If we can't message the room we won't make any changes here
-                if room.set_tag("dev.pokem.block".into(), TagInfo::default()).await.is_ok() {
-                    room.send(RoomMessageEventContent::text_plain("Pok'em has been blocked from sending messages to this room.\nSend `.unblock` to allow messages again."))
+        move |_, _, room| {
+            let blocked = blocked.clone();
+            async move {
+                if can_message_room(&room).await {
+                    // If we can't message the room we won't make any changes here
+                    if room
+                        .set_tag("dev.pokem.block".into(), TagInfo::default())
+                        .await
+                        .is_ok()
+                    {
+                        room.send(RoomMessageEventContent::text_plain(blocked))
+                            .await
+                            .expect("Failed to send message");
+                    } else {
+                        room.send(RoomMessageEventContent::text_plain(
+                            "ERROR: Failed to block myself.",
+                        ))
                         .await
                         .expect("Failed to send message");
-                } else {
-                    room.send(RoomMessageEventContent::text_plain("ERROR: Failed to block myself."))
-                        .await
-                        .expect("Failed to send message");
+                    }
                 }
+                Ok(())
             }
-            Ok(())
         },
     );
 
