@@ -15,4 +15,4 @@ permissions:
 
 jobs:
   audit:
-    uses: arcuru/actions/.github/workflows/security-audit.yml@d9e58e8a932f8b6cfbac9b3bf42b8dcfae37a147 # v0.5.1
+    uses: arcuru/actions/.github/workflows/security-audit.yml@7de91c34b315799ff3b9948a140c42ff8e7b7310 # v0.5.2
